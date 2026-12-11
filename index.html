@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>批次圖片縮圖工具</title>
+<style>
+:root{color-scheme:light;--ink:#172738;--muted:#52667a;--line:#d8e4ed;--accent:#075e57;--surface:#fff}
+*{box-sizing:border-box}body{margin:0;background:#edf4f7;color:var(--ink);font:15px/1.55 system-ui,"Microsoft JhengHei",sans-serif}
+main{max-width:920px;margin:48px auto;padding:0 18px 42px}header{margin-bottom:24px}h1{font-size:clamp(28px,5vw,42px);letter-spacing:-.04em;margin:0 0 5px}h2{font-size:19px;margin:0}p{margin:5px 0;color:var(--muted)}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:20px;margin-bottom:14px}
+.drop{border:2px dashed #92b8b7;background:#f4fbfa;text-align:center;padding:25px;border-radius:13px}.drop.over{background:#d7f3ec;border-color:var(--accent)}
+button,input,select{font:inherit}button,.picker{display:inline-block;padding:9px 15px;border-radius:9px;border:1px solid var(--line);background:white;color:var(--ink);font-weight:650;cursor:pointer}.primary,.picker{background:var(--accent);color:white;border-color:var(--accent)}button:disabled{opacity:.45;cursor:default}
+:focus-visible,.picker:focus-within{outline:3px solid #439ad0;outline-offset:3px}.picker input{position:absolute;width:1px;height:1px;opacity:0}
+.options,.actions,.result-title{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.options{margin:18px 0}.options label{display:flex;align-items:center;gap:7px;flex-wrap:wrap}select,input[type=number]{padding:7px;border:1px solid var(--line);border-radius:7px;background:white;color:inherit}input[type=number]{width:102px}
+.result-title{justify-content:space-between}progress{width:100%;height:12px;accent-color:var(--accent)}.entry{padding:10px 0;border-top:1px solid var(--line);display:flex;gap:12px;align-items:center}.entry img{width:46px;height:46px;object-fit:contain;background:#eff5f7;border-radius:7px}.entry>div{min-width:0;overflow-wrap:anywhere}.entry small{display:block;color:var(--muted)}.entry small.error{color:#a32a24}#items{margin-top:14px}.subtle{font-size:13px}@media(max-width:520px){main{margin-top:23px}.panel{padding:14px}}
+</style>
+</head>
+<body>
+<main>
+<header><h1>批次圖片縮圖</h1><p>每張輸出最多 500 KB。圖片在你的瀏覽器內處理，可離線使用。</p></header>
+<section class="panel" aria-label="圖片與設定">
+<div class="drop" id="drop">
+<label class="picker">選擇圖片<input id="files" type="file" multiple accept="image/*"></label>
+<p>也可以一次拖入多張圖片</p>
+</div>
+<div class="options">
+<label>最長邊上限 <input id="edge" type="number" min="1" max="8192" value="1920" step="1" required> px</label>
+<label>輸出格式 <select id="format"><option value="image/jpeg">JPG</option><option value="image/webp">WebP（保留透明）</option></select></label>
+</div>
+<p class="subtle">維持原比例，必要時會再縮小。JPG 的透明區域會填白，動圖只輸出靜態畫面。</p>
+</section>
+<section class="panel" aria-label="處理結果">
+<div class="result-title"><h2>處理結果</h2><div class="actions"><button id="clear" type="button" disabled>清空</button><button id="download" class="primary" type="button" disabled>下載全部 ZIP</button></div></div>
+<p id="status" role="status">尚未選擇圖片</p>
+<progress id="progress" hidden aria-label="處理進度"></progress>
+<div id="items"></div>
+</section>
+</main>
+<script>
+'use strict';
+const limit = 500000;
+const byId = id => document.getElementById(id);
+const input = byId('files'), edge = byId('edge'), format = byId('format');
+const drop = byId('drop'), download = byId('download'), clear = byId('clear');
+const status = byId('status'), progress = byId('progress'), items = byId('items');
+let selections = [], outputs = [], previewUrls = [], busy = false;
+
+function setBusy(value) {
+  busy = value;
+  input.disabled = edge.disabled = format.disabled = value;
+  clear.disabled = value || selections.length === 0;
+  download.disabled = value || outputs.length === 0;
+}
+
+function loadImage(file) {
+  const url = URL.createObjectURL(file);
+  const image = new Image();
+  return new Promise((resolve, reject) => {
+    image.onload = () => resolve({image, release: () => URL.revokeObjectURL(url)});
+    image.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('瀏覽器無法讀取此圖片'));
+    };
+    image.src = url;
+  });
+}
+
+async function resize(file, maxEdge, type) {
+  const {image, release} = await loadImage(file);
+  const canvas = document.createElement('canvas');
+  try {
+    const longest = Math.max(image.naturalWidth, image.naturalHeight);
+    if (!longest) throw new Error('圖片尺寸無效');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('瀏覽器無法處理圖片');
+    function encode(quality) {
+      return new Promise((resolve, reject) => canvas.toBlob(blob => {
+        if (!blob || blob.type !== type) {
+          reject(new Error('無法輸出此格式，可試著改選 JPG'));
+        } else resolve(blob);
+      }, type, quality));
+    }
+    let length = Math.min(longest, maxEdge);
+    while (true) {
+      canvas.width = Math.max(1, Math.round(image.naturalWidth * length / longest));
+      canvas.height = Math.max(1, Math.round(image.naturalHeight * length / longest));
+      ctx.imageSmoothingQuality = 'high';
+      if (type === 'image/jpeg') {
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+      }
+      ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+      let best = await encode(0.92);
+      if (best.size > limit) {
+        best = await encode(0.45);
+        if (best.size <= limit) {
+          let low = 0.45, high = 0.92;
+          for (let i = 0; i < 6; i++) {
+            const middle = (low + high) / 2;
+            const trial = await encode(middle);
+            if (trial.size <= limit) { best = trial; low = middle; }
+            else high = middle;
+          }
+        }
+      }
+      if (best.size <= limit) return {blob: best, width: canvas.width, height: canvas.height};
+      if (length <= 1) throw new Error('無法壓到 500 KB 以下');
+      length = Math.max(1, Math.floor(length * 0.8));
+    }
+  } finally {
+    canvas.width = canvas.height = 1;
+    release();
+  }
+}
+
+function resetResults() {
+  previewUrls.forEach(url => URL.revokeObjectURL(url));
+  previewUrls = [];
+  outputs = [];
+  items.replaceChildren();
+}
+
+function showResult(file, result, error) {
+  const row = document.createElement('div');
+  row.className = 'entry';
+  if (result) {
+    const preview = document.createElement('img');
+    preview.alt = '';
+    preview.loading = 'lazy';
+    preview.src = URL.createObjectURL(result.blob);
+    previewUrls.push(preview.src);
+    row.append(preview);
+  }
+  const details = document.createElement('div');
+  const title = document.createElement('strong');
+  const summary = document.createElement('small');
+  title.textContent = file.name;
+  if (result) {
+    summary.textContent = result.width + ' × ' + result.height + ' px ｜ ' +
+      (file.size / 1000).toFixed(1) + ' → ' + (result.blob.size / 1000).toFixed(1) + ' KB';
+  } else {
+    summary.textContent = error.message;
+    summary.className = 'error';
+  }
+  details.append(title, summary);
+  row.append(details);
+  items.append(row);
+}
+
+async function processImages() {
+  if (busy || !selections.length || !edge.reportValidity()) return;
+  const maxEdge = edge.valueAsNumber, type = format.value;
+  resetResults();
+  setBusy(true);
+  progress.hidden = false;
+  progress.max = selections.length;
+  progress.value = 0;
+  try {
+    for (const file of selections) {
+      status.textContent = '處理中 ' + (progress.value + 1) + ' / ' + selections.length;
+      try {
+        const result = await resize(file, maxEdge, type);
+        outputs.push({file, ...result, extension: type === 'image/jpeg' ? '.jpg' : '.webp'});
+        showResult(file, result);
+      } catch (error) {
+        showResult(file, null, error);
+      }
+      progress.value++;
+    }
+  } finally {
+    const failed = selections.length - outputs.length;
+    status.textContent = '完成 ' + outputs.length + ' 張' + (failed ? '，' + failed + ' 張未能處理' : '');
+    progress.hidden = true;
+    setBusy(false);
+  }
+}
+
+function addFiles(files) {
+  if (busy || !files.length || !edge.reportValidity()) return;
+  selections = [...selections, ...files];
+  processImages();
+}
+
+input.addEventListener('change', () => { addFiles([...input.files]); input.value = ''; });
+for (const control of [edge, format]) control.addEventListener('change', processImages);
+for (const event of ['dragenter','dragover','dragleave','drop']) {
+  drop.addEventListener(event, e => {
+    e.preventDefault();
+    drop.classList.toggle('over', !busy && (event === 'dragenter' || event === 'dragover'));
+    if (event === 'drop') addFiles([...e.dataTransfer.files]);
+  });
+}
+clear.addEventListener('click', () => {
+  selections = []; resetResults(); status.textContent = '尚未選擇圖片'; setBusy(false);
+});
+
+const crcTable = Uint32Array.from({length: 256}, (_, i) => {
+  for (let bit = 0; bit < 8; bit++) i = (i >>> 1) ^ ((i & 1) ? 0xedb88320 : 0);
+  return i;
+});
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (const byte of bytes) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 255];
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+async function makeZip(entries) {
+  const encoder = new TextEncoder();
+  const parts = [], directory = [], names = new Set();
+  let offset = 0, directorySize = 0;
+  if (entries.length > 65535) throw new Error('圖片過多，請分批下載');
+  for (const {file, blob, extension} of entries) {
+    const base = Array.from(file.name.replace(/\.[^.]*$/, '')
+      .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').replace(/[. ]+$/g, '') || 'image').slice(0, 55).join('');
+    let name = base + extension;
+    for (let count = 2; names.has(name.toLowerCase()); count++) name = base + '-' + count + extension;
+    names.add(name.toLowerCase());
+    const filename = encoder.encode(name);
+    const checksum = crc32(new Uint8Array(await blob.arrayBuffer()));
+    const local = new DataView(new ArrayBuffer(30));
+    local.setUint32(0, 0x04034b50, true);
+    local.setUint16(4, 20, true);
+    local.setUint16(6, 0x800, true); // UTF-8 file names
+    local.setUint16(12, 33, true); // DOS date: 1980-01-01
+    local.setUint32(14, checksum, true);
+    local.setUint32(18, blob.size, true);
+    local.setUint32(22, blob.size, true);
+    local.setUint16(26, filename.length, true);
+    const central = new DataView(new ArrayBuffer(46));
+    central.setUint32(0, 0x02014b50, true);
+    central.setUint16(4, 20, true);
+    new Uint8Array(central.buffer, 6, 26).set(new Uint8Array(local.buffer, 4, 26));
+    central.setUint32(42, offset, true);
+    parts.push(local.buffer, filename, blob);
+    directory.push(central.buffer, filename);
+    offset += local.byteLength + filename.length + blob.size;
+    directorySize += central.byteLength + filename.length;
+    if (offset + directorySize + 22 > 0xffffffff) throw new Error('ZIP 容量超過上限，請分批下載');
+  }
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, entries.length, true);
+  end.setUint16(10, entries.length, true);
+  end.setUint32(12, directorySize, true);
+  end.setUint32(16, offset, true);
+  return new Blob([...parts, ...directory, end.buffer], {type: 'application/zip'});
+}
+
+download.addEventListener('click', async () => {
+  setBusy(true);
+  status.textContent = '正在打包 ' + outputs.length + ' 張圖片…';
+  try {
+    const url = URL.createObjectURL(await makeZip(outputs));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'resized-images.zip';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    status.textContent = '已開始下載 ZIP（' + outputs.length + ' 張）';
+  } catch (error) {
+    status.textContent = '打包失敗：' + error.message;
+  } finally { setBusy(false); }
+});
+</script>
+</body>
+</html>
